@@ -30,6 +30,24 @@ pub const FLAG_QUIT: u32 = 16u32
 pub const FLAG_HAS_FOCUS_VALUE: u32 = 32u32
 /// Set when an active visible `Role.Dialog` node lives inside an input-blocking overlay container.
 pub const FLAG_MODAL: u32 = 64u32
+/// Set when read-only text is selected: `select_text_at..select_text_at + select_text_len` in the
+/// `text` plane holds the selected UTF-8 text.
+pub const FLAG_SELECTION: u32 = 128u32
+/// Set on the frame whose step asked to copy the selection (Ctrl/Cmd+C or the Copy menu item):
+/// the host writes the selected text to the system clipboard.
+pub const FLAG_COPY: u32 = 256u32
+/// Set while the selection's Copy menu is open (the host suppresses its own context menu).
+pub const FLAG_MENU: u32 = 512u32
+
+/// Pointer button packed into `EV_DOWN`/`EV_UP` `mods` bits 16-17 (0 left, 1 right, 2 middle).
+pub const BUTTON_SHIFT: u32 = 16u32
+pub const BUTTON_MASK: u32 = 3u32
+
+/// Size of the selection's Copy menu, in points.
+priv const MENU_W: f32 = 132.0
+priv const MENU_H: f32 = 30.0
+priv const MENU_LABEL: str = "Copy"
+priv const MENU_HINT: str = "Ctrl+C"
 
 /// `SurfaceWire.flags` bits.
 pub const SURFACE_VISIBLE: u32 = 1u32
@@ -98,6 +116,11 @@ pub struct FrameHeader {
     focus_value_at: u32 = 0u32
     focus_value_len: u32 = 0u32
     has_modal: bool = false
+    has_selection: bool = false
+    select_text_at: u32 = 0u32
+    select_text_len: u32 = 0u32
+    copy: bool = false
+    menu: bool = false
 }
 
 /// Retained window, headless frame buffers, and reusable projection scratch slices.
@@ -123,6 +146,17 @@ pub struct Surface<Msg> {
     priv focus_value_at: u32 = 0u32
     priv focus_value_len: u32 = 0u32
     priv field_control_nodes: Vec<u32> = []
+    /// Read-only text selection (`ui.TextSelect`), its highlight and menu quads (painted after
+    /// the frame's own quads), and the bytes appended after the frame's text plane.
+    priv sel: ui.TextSelect = ui.TextSelect.new()
+    priv sel_quads: Vec<ui.engine.QuadInst> = []
+    priv sel_bytes: Vec<u8> = []
+    priv sel_text_at: u32 = 0u32
+    priv sel_text_len: u32 = 0u32
+    priv copy_now: bool = false
+    priv menu_open: bool = false
+    priv menu_x: f32 = 0.0
+    priv menu_y: f32 = 0.0
 }
 
 /// Opens a browser surface with `DEFAULT_CAPACITY` reserved slots.
@@ -400,11 +434,15 @@ priv fn finish_step<Msg>(mut s: Surface<Msg>, key_sel_changed: bool) -> FrameHea
 
     let focus_ring = s.win.slab.shown.focus_anchor != ui.NO_NODE
     let wakeup = s.wakeup()
-    let text_len = if fb.text.len() > 0u64 { fb.text.len() } else { s.win.slab.v.decl.bytes.len() }
+    let base_len = if fb.text.len() > 0u64 { fb.text.len() } else { s.win.slab.v.decl.bytes.len() }
+    paint_selection(mut s, base_len)
+    let text_len = base_len + s.sel_bytes.len()
+    let copy = s.copy_now && s.sel_text_len > 0u32
+    s.copy_now = false
     FrameHeader {
         focus_ring
         wakeup
-        quads: clamp_u32(fb.quads.len())
+        quads: clamp_u32(fb.quads.len() + s.sel_quads.len())
         tris: clamp_u32(fb.tris.len())
         icons: clamp_u32(fb.icons.len())
         runs: clamp_u32(s.runs.len())
@@ -427,7 +465,180 @@ priv fn finish_step<Msg>(mut s: Surface<Msg>, key_sel_changed: bool) -> FrameHea
         focus_value_at
         focus_value_len
         has_modal: has_active_modal_dialog(s.win)
+        has_selection: s.sel_text_len > 0u32
+        select_text_at: s.sel_text_at
+        select_text_len: s.sel_text_len
+        copy
+        menu: s.menu_open
     }
+}
+
+/// The frame's text plane: spliced `fb.text` when non-empty, else the declaration's bytes.
+priv fn frame_text<Msg>(s: Surface<Msg>) -> [u8] {
+    pick_text(s.shell.core.fb.text.view_of(), s.win.slab.v.decl.bytes.view_of())
+}
+
+priv fn pick_text(fb_text: [u8], decl_bytes: [u8]) -> [u8] {
+    if fb_text.len() > 0u64 { fb_text } else { decl_bytes }
+}
+
+/// Collects this frame's selectable runs and builds the highlight, the Copy menu and the
+/// selected text appended after the frame's `base_len` text bytes.
+priv fn paint_selection<Msg>(mut s: Surface<Msg>, base_len: u64) {
+    let fb = s.shell.core.fb
+    s.sel.collect(s.win.slab.v.decl, s.runs.view_of(),
+        pick_text(s.shell.core.fb.text.view_of(), s.win.slab.v.decl.bytes.view_of()), fb.clips.view_of())
+    s.sel_quads.clear()
+    s.sel_bytes.clear()
+    s.sel_text_at = 0u32
+    s.sel_text_len = 0u32
+    s.sel.quads(pick_text(s.shell.core.fb.text.view_of(), s.win.slab.v.decl.bytes.view_of()), mut s.sel_quads)
+    let picked = s.sel.text(frame_text(s))
+    if picked.len() == 0u64 { s.menu_open = false }
+    if picked.len() > 0u64 && base_len + picked.len() <= 4294967295u64 {
+        s.sel_text_at = base_len.to_u32()
+        s.sel_text_len = picked.len().to_u32()
+        s.sel_bytes.push_bytes(picked)
+    }
+    if s.menu_open { paint_menu(mut s, base_len) }
+}
+
+priv fn menu_rect<Msg>(s: Surface<Msg>) -> ui.Rect {
+    let vp = s.win.vp()
+    let vw = vp.w
+    let vh = vp.h
+    let x = if vw > MENU_W && s.menu_x + MENU_W > vw { vw - MENU_W } else { s.menu_x }
+    let y = if vh > MENU_H && s.menu_y + MENU_H > vh { vh - MENU_H } else { s.menu_y }
+    ui.Rect.new(x, y, MENU_W, MENU_H)
+}
+
+/// Draws the selection's Copy menu on the overlay layer: a raised panel plus two labels whose
+/// bytes follow the selected text in the text plane.
+priv fn paint_menu<Msg>(mut s: Surface<Msg>, base_len: u64) {
+    let r = menu_rect(s)
+    let theme = ui.Theme.dark()
+    let flags = ui.engine.quad_flags_for_band(0u32, true)
+    s.sel_quads.push(ui.engine.quad(r, ui.Rect.zero(), ui.engine.QUAD_RECT, flags, 8.0, 1.0,
+        theme.surface, theme.border, 18.0, 6.0, 0.45, 1.0))
+    let label_at = base_len + s.sel_bytes.len()
+    s.sel_bytes.push_bytes(MENU_LABEL)
+    let hint_at = base_len + s.sel_bytes.len()
+    s.sel_bytes.push_bytes(MENU_HINT)
+    if hint_at + MENU_HINT.len() > 4294967295u64 { return }
+    let pad = 12.0
+    let text = ui.Rect.new(r.x + pad, r.y, r.w - pad * 2.0, r.h)
+    s.runs.push(ui.engine.text_run(text, ui.Rect.zero(), label_at.to_u32(), MENU_LABEL.len().to_u32(),
+        13.0, ui.FACE_MEDIUM, 128u8, 244u8, 244u8, 245u8, 255u8))
+    s.runs.push(ui.engine.text_run(text, ui.Rect.zero(), hint_at.to_u32(), MENU_HINT.len().to_u32(),
+        12.0, 0u8, 128u8 | 2u8, 161u8, 161u8, 170u8, 255u8))
+}
+
+/// True when `(x, y)` lands on an interactive control (button, field, clickable container) or
+/// an input-blocking overlay in the frame the user is looking at.
+priv fn control_at<Msg>(s: Surface<Msg>, x: f32, y: f32) -> bool {
+    let decl = s.win.slab.v.decl
+    for hit in s.mirror.hits {
+        let r = hit.at
+        if !(x >= r.x && y >= r.y && x < r.x + r.w && y < r.y + r.h) { continue }
+        let c = hit.clip
+        if c.w > 0.0 && c.h > 0.0 && !(x >= c.x && y >= c.y && x < c.x + c.w && y < c.y + c.h) { continue }
+        if hit.blocks || hit.kind is .Button { return true }
+        let node = hit.node.to_u64()
+        if node < decl.msg.len() && decl.msg[node] is .Some(_) { return true }
+    }
+    false
+}
+
+/// True while the focused control is a text field, whose own keys win.
+priv fn field_focused<Msg>(s: Surface<Msg>) -> bool {
+    let focus = s.win.eph.focus
+    if focus.is_none() { return false }
+    for field in s.win.slab.v.fields {
+        let node = field.node.to_u64()
+        if node < s.win.slab.v.decl.id.len() && s.win.slab.v.decl.id[node] == focus { return true }
+    }
+    false
+}
+
+/// Routes one host event through the read-only text selection first. Returns true when the
+/// selection consumed it (a press on plain text, its drag and release, Ctrl/Cmd+C/A, Escape,
+/// the Copy menu), so it never reaches the app.
+priv fn select_event<Msg>(mut s: Surface<Msg>, kind: u32, mods: u32, a: i32, b: i32, now_ns: u64) -> bool {
+    let x = a.to_f32() / 16.0
+    let y = b.to_f32() / 16.0
+    let button = (mods >> BUTTON_SHIFT) & BUTTON_MASK
+    if kind == ui.engine.EV_DOWN {
+        if s.menu_open {
+            s.menu_open = false
+            let m = menu_rect(s)
+            if button == 0u32 && x >= m.x && y >= m.y && x < m.x + m.w && y < m.y + m.h {
+                s.copy_now = true
+                return true
+            }
+            if button != 0u32 { return true }
+        }
+        if button == 1u32 {
+            // Right press on selected text opens the Copy menu.
+            if s.sel.has_selection() && s.sel.run_at(x, y, 2.0) is .Some(_) {
+                s.menu_open = true
+                s.menu_x = x
+                s.menu_y = y
+                return true
+            }
+            return false
+        }
+        if button != 0u32 { return false }
+        let blocked = control_at(s, x, y)
+        return s.sel.press(pick_text(s.shell.core.fb.text.view_of(), s.win.slab.v.decl.bytes.view_of()), x, y, now_ns, blocked)
+    }
+    if kind == ui.engine.EV_MOVE {
+        if !s.sel.dragging { return false }
+        return s.sel.drag(pick_text(s.shell.core.fb.text.view_of(), s.win.slab.v.decl.bytes.view_of()), x, y)
+    }
+    if kind == ui.engine.EV_UP { return s.sel.release() }
+    if kind == ui.engine.EV_BLUR {
+        s.menu_open = false
+        let _ = s.sel.release()
+        return false
+    }
+    if kind == ui.engine.EV_SCROLL {
+        s.menu_open = false
+        return false
+    }
+    if kind == ui.engine.EV_KEY {
+        if field_focused(s) { return false }
+        let m = ui.engine.mac_mods(mods)
+        let ch = if a >= 65 && a <= 90 { a + 32 } else { a }
+        if a == 27 {
+            let had = s.menu_open || s.sel.active
+            s.menu_open = false
+            let _ = s.sel.clear()
+            return had
+        }
+        if m.cmd && !m.opt && !m.ctrl && ch == 99 {
+            if !s.sel.has_selection() { return false }
+            s.copy_now = true
+            s.menu_open = false
+            return true
+        }
+        if m.cmd && !m.opt && !m.ctrl && !m.shift && ch == 97 {
+            s.menu_open = false
+            return s.sel.select_all()
+        }
+    }
+    false
+}
+
+/// Host-measured glyph advances for the runs of the last frame (see `ui.TextSelect.measure`):
+/// per run with a non-zero size, a count then that many cumulative x offsets. Returns true when
+/// a selection is showing, so the host should step once more to repaint its highlight.
+pub fn Surface.measure<Msg>(mut s: Surface<Msg>, data: [f32]) -> bool {
+    s.sel.measure(s.runs.view_of(), pick_text(s.shell.core.fb.text.view_of(), s.win.slab.v.decl.bytes.view_of()), data)
+}
+
+/// The selected read-only text, or `""`.
+pub fn Surface.selection_text<Msg>(s: Surface<Msg>) -> str {
+    s.sel.text(frame_text(s))
 }
 
 /// True for key, text, and hotkey wire kinds that count as keyboard modality input.
@@ -533,6 +744,10 @@ pub fn Surface.step_with<A, Msg: std.Clone + std.Storable>(
     on: |mut A, move Msg, move ui.Cmds<Msg>| -> ui.Cmds<Msg> from { s, on },
 ) -> FrameHeader {
     let snap = begin_step(mut s, now_ns, kind, mods, a, b)
+    if select_event(mut s, snap.ev.kind, mods, a, b, snap.ev.t_ns) {
+        let _ = s.win.step_with(app, mut s.shell, ui.OutlineText {}, draw)
+        return finish_step(mut s, false)
+    }
     let alive = ui.engine.route_event_tick_with(snap.ev, mut s.win, mut app, draw, on)
     let outcome: StepOutcome = if !alive {
         .Stopped
@@ -560,6 +775,10 @@ pub fn Surface.step<A: ui.App<Msg>, Msg: std.Clone>(
     b: i32,
 ) -> FrameHeader {
     let snap = begin_step(mut s, now_ns, kind, mods, a, b)
+    if select_event(mut s, snap.ev.kind, mods, a, b, snap.ev.t_ns) {
+        let _ = s.win.step(app, mut s.shell, ui.OutlineText {})
+        return finish_step(mut s, false)
+    }
     let alive = ui.engine.route_event_tick(snap.ev, mut s.win, mut app)
     let outcome: StepOutcome = if !alive {
         .Stopped
@@ -578,8 +797,12 @@ pub fn write_header(h: FrameHeader, mut out: [u32]) -> u32 {
     if out.len() < HEADER_WORDS { return 0u32 }
     let has_fv = !h.quit && h.has_focus_value
     let is_modal = !h.quit && h.has_modal
+    let has_sel = !h.quit && h.has_selection
     let flags = (if h.focus_ring { FLAG_RING } else { 0u32 })
         | (if h.quit { FLAG_QUIT } else { 0u32 })
+        | (if has_sel { FLAG_SELECTION } else { 0u32 })
+        | (if has_sel && h.copy { FLAG_COPY } else { 0u32 })
+        | (if has_sel && h.menu { FLAG_MENU } else { 0u32 })
         | (if has_fv { FLAG_HAS_FOCUS_VALUE } else { 0u32 })
         | (if is_modal { FLAG_MODAL } else { 0u32 })
     let deadline_ns = 0u64
@@ -623,7 +846,11 @@ pub fn write_header(h: FrameHeader, mut out: [u32]) -> u32 {
     let fv_len = if has_fv { h.focus_value_len } else { 0u32 }
     out[24u64] = fv_at
     out[25u64] = fv_len
-    for i in 26u64..HEADER_WORDS { out[i] = 0u32 }
+    let sel_at = if has_sel { h.select_text_at } else { 0u32 }
+    let sel_len = if has_sel { h.select_text_len } else { 0u32 }
+    out[26u64] = sel_at
+    out[27u64] = sel_len
+    for i in 28u64..HEADER_WORDS { out[i] = 0u32 }
     1u32
 }
 
@@ -966,8 +1193,16 @@ priv fn clamp_u32(v: u64) -> u32 {
     if v > 4294967295u64 { 4294967295u32 } else { v.to_u32() }
 }
 
+/// The frame's quads followed by the selection highlight and Copy menu quads.
 pub fn Surface.copy_quads<Msg>(s: Surface<Msg>, mut out: [ui.engine.QuadInst]) -> u32 {
-    copy_all(s.shell.core.fb.quads.view_of(), mut out)
+    let base = s.shell.core.fb.quads.view_of()
+    let extra = s.sel_quads.view_of()
+    let n = base.len() + extra.len()
+    if out.len() >= n && n > 0u64 {
+        for i in 0u64..base.len() { out[i] = base[i] }
+        for i in 0u64..extra.len() { out[base.len() + i] = extra[i] }
+    }
+    clamp_u32(n)
 }
 
 pub fn Surface.copy_tris<Msg>(s: Surface<Msg>, mut out: [ui.engine.TriInst]) -> u32 {
@@ -998,10 +1233,16 @@ pub fn Surface.copy_clips<Msg>(s: Surface<Msg>, mut out: [ui.engine.ClipRect]) -
     copy_all(s.shell.core.fb.clips.view_of(), mut out)
 }
 
+/// The frame's text plane followed by the selected text and the Copy menu's labels.
 pub fn Surface.copy_text<Msg>(s: Surface<Msg>, mut out: [u8]) -> u32 {
-    let fb_text = s.shell.core.fb.text.view_of()
-    let src = if fb_text.len() > 0u64 { fb_text } else { s.win.slab.v.decl.bytes.view_of() }
-    copy_all(src, mut out)
+    let src = frame_text(s)
+    let extra = s.sel_bytes.view_of()
+    let n = src.len() + extra.len()
+    if out.len() >= n && n > 0u64 {
+        let _ = std.slice.copy_from<u8>(mut out[0u64..src.len()], src)
+        for i in 0u64..extra.len() { out[src.len() + i] = extra[i] }
+    }
+    clamp_u32(n)
 }
 
 pub fn Surface.copy_controls<Msg>(s: Surface<Msg>, mut out: [ui.engine.A11yNode]) -> u32 {

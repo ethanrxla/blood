@@ -1,0 +1,502 @@
+/// Read-only text selection over an encoded frame: the pointer drags a selection across the
+/// glyphs of plain text (`Kind.Text` nodes, never buttons or fields) in reading order, a
+/// double-click takes a word and a triple-click a whole run, and `text` joins what is selected
+/// (a tab between runs on one line, a newline between lines). `quads` paints the highlight
+/// under the selected glyphs in each run's own draw band and clip.
+///
+/// The model keeps no frame pointers: an end is a node index plus a hash of that node's text,
+/// so a rebuilt frame (a table that gained a row) finds the same text again or drops the end.
+/// Glyph positions come from host-measured advances (`TextSelect.measure`) when the host draws
+/// with its own fonts, or else spread evenly over the run's laid-out width.
+namespace ui
+
+/// No advances measured for this run.
+pub const SELECT_NO_ADV: u32 = 0xFFFFFFFFu32
+
+/// Milliseconds between presses that still count as one multi-click.
+pub const SELECT_MULTI_CLICK_NS: u64 = 500000000u64
+
+/// One selectable text run of a frame, in reading (declaration) order.
+@derive(Copy, Eq)
+pub struct SelectRun {
+    /// Declaring node index in `Decl`.
+    node: u32
+    /// Index into the frame's run list.
+    run: u32
+    /// UTF-8 bytes in the frame's text.
+    at: u32
+    len: u32
+    /// FNV-1a hash of the run's bytes.
+    hash: u64
+    /// Drawn text rect (rest plus shift), in points.
+    rect: ui.Rect
+    /// Visible area: the run's clip; `w == 0` means unclipped.
+    clip: ui.Rect
+    /// The run's clip slot (`NO_CLIP` for an inline clip), draw band, and layer.
+    clip_ix: u32
+    band: u32
+    overlay: bool
+    /// Text alignment code 0..2 (left, center, right).
+    align: u8
+    /// Index of this run's `scalars + 1` advances in `TextSelect.adv`, or `SELECT_NO_ADV`.
+    adv: u32
+    /// UTF-8 scalars in the run.
+    scalars: u32
+}
+
+/// One end of a selection: a byte offset into the text of node `node` whose bytes hash to `hash`.
+@derive(Copy, Eq)
+pub struct SelectPoint { node: u32 = 0u32, hash: u64 = 0u64, byte: u32 = 0u32 }
+
+@derive(Copy, Eq)
+priv struct SelectAdvKey { node: u32, hash: u64, at: u32, n: u32 }
+
+/// Selection state plus this frame's selectable runs.
+pub struct TextSelect {
+    runs: Vec<ui.SelectRun> = []
+    anchor: ui.SelectPoint = ui.SelectPoint {}
+    caret: ui.SelectPoint = ui.SelectPoint {}
+    /// A selection exists (it may be empty while a press has not moved yet).
+    active: bool = false
+    /// The pointer that started the selection is still down.
+    dragging: bool = false
+    /// Highlight fill, in sRGB with alpha.
+    fill: ui.Color = ui.Color.from_rgb(0x3390ffu32, 0.38)
+    priv clicks: u32 = 0u32
+    priv last_ns: u64 = 0u64
+    priv last_x: f32 = 0.0
+    priv last_y: f32 = 0.0
+    priv last_run: u64 = 0u64
+    /// Whole-word (2) or whole-run (3) granularity of the press that started the drag.
+    priv unit: u32 = 1u32
+    priv word_lo: ui.SelectPoint = ui.SelectPoint {}
+    priv word_hi: ui.SelectPoint = ui.SelectPoint {}
+    priv adv_keys: Vec<SelectAdvKey> = []
+    priv adv: Vec<f32> = []
+    priv scratch: Vec<u32> = []
+}
+
+pub fn TextSelect.new() -> ui.TextSelect { ui.TextSelect {} }
+
+/// FNV-1a over `bytes`.
+@budget(max_heap_allocs: 0)
+pub fn select_hash(bytes: [u8]) -> u64 {
+    let h = 0xcbf29ce484222325u64
+    for b in bytes {
+        h = h ^ b.to_u64()
+        h = h.wrapping_mul(0x100000001b3u64)
+    }
+    h
+}
+
+/// UTF-8 scalars in `bytes`.
+@budget(max_heap_allocs: 0)
+pub fn select_scalars(bytes: [u8]) -> u32 {
+    let n = 0u32
+    for b in bytes { if (b & 0xC0u8) != 0x80u8 { n += 1u32 } }
+    n
+}
+
+@budget(max_heap_allocs: 0)
+priv fn run_bytes(text: [u8], r: ui.SelectRun) -> [u8] {
+    let at = r.at.to_u64()
+    let end = at + r.len.to_u64()
+    if end > text.len() { return text[0u64..0u64] }
+    text[at..end]
+}
+
+@budget(max_heap_allocs: 0)
+priv fn rect_has(r: ui.Rect, x: f32, y: f32) -> bool {
+    x >= r.x && y >= r.y && x < r.x + r.w && y < r.y + r.h
+}
+
+@budget(max_heap_allocs: 0)
+priv fn visible_at(r: ui.SelectRun, x: f32, y: f32) -> bool {
+    if r.clip.w <= 0.0 || r.clip.h <= 0.0 { return true }
+    rect_has(r.clip, x, y)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn visible_any(r: ui.SelectRun) -> bool {
+    if r.clip.w <= 0.0 && r.clip.h <= 0.0 { return true }
+    let x0 = std.num.max<f32>(r.rect.x, r.clip.x)
+    let y0 = std.num.max<f32>(r.rect.y, r.clip.y)
+    let x1 = std.num.min<f32>(r.rect.x + r.rect.w, r.clip.x + r.clip.w)
+    let y1 = std.num.min<f32>(r.rect.y + r.rect.h, r.clip.y + r.clip.h)
+    x1 > x0 && y1 > y0
+}
+
+/// Rebuilds this frame's selectable runs from the encoded `runs` over `text` (the frame's text
+/// plane), keeping only runs whose node in `decl` is plain text. `clips` resolves clip slots.
+pub fn TextSelect.collect(mut t: ui.TextSelect, decl: ui.engine.Decl, runs: [ui.engine.TextRun],
+    text: [u8], clips: [ui.engine.ClipRect]) {
+    t.runs.clear()
+    // Text nodes in declaration order; their bytes are appended in that order too.
+    t.scratch.clear()
+    let n = std.num.min<u64>(decl.kind.len(), std.num.min<u64>(decl.text_at.len(), decl.text_len.len()))
+    for i in 0u64..n {
+        if decl.text_len[i] > 0u32 && decl.kind[i] is .Text { t.scratch.push(i.to_u32()) }
+    }
+    let j = 0u64
+    for ri in 0u64..runs.len() {
+        let run = runs[ri]
+        if run.size_milli == 0u16 || run.byte_len == 0u32 { continue }
+        let at = run.byte_off
+        // Two-pointer walk; fall back to a full scan when the order is not monotonic.
+        let found = false
+        let k = j
+        while k < t.scratch.len() {
+            let node = t.scratch[k].to_u64()
+            if decl.text_at[node] == at && decl.text_len[node] == run.byte_len { found = true; break }
+            if decl.text_at[node] > at { break }
+            k += 1u64
+        }
+        if !found {
+            k = 0u64
+            while k < t.scratch.len() {
+                let node = t.scratch[k].to_u64()
+                if decl.text_at[node] == at && decl.text_len[node] == run.byte_len { found = true; break }
+                k += 1u64
+            }
+        }
+        if !found { continue }
+        j = k + 1u64
+        let node = t.scratch[k]
+        let rc = std.simd.f32x4.to_array(run.rect)
+        let sh = std.simd.f32x2.to_array(run.shift)
+        let rect = ui.Rect.new(rc[0u64] + sh[0u64], rc[1u64] + sh[1u64], rc[2u64], rc[3u64])
+        if !(rect.w > 0.0) || !(rect.h > 0.0) { continue }
+        let cl = std.simd.f32x4.to_array(run.clip)
+        let clip_ix = ui.engine.NO_CLIP
+        let band = 0u32
+        let clip = ui.Rect.new(cl[0u64], cl[1u64], cl[2u64], cl[3u64])
+        if (run.align & ui.engine.RUN_CLIP_INDEX) != 0u8 {
+            clip_ix = cl[0u64].to_bits()
+            if (run.align & ui.engine.RUN_BANDED) != 0u8 { band = cl[1u64].to_bits() & ui.engine.MAX_DRAW_BAND }
+            clip = if clip_ix != ui.engine.NO_CLIP && clip_ix.to_u64() < clips.len() {
+                let c = std.simd.f32x4.to_array(clips[clip_ix.to_u64()].rect)
+                ui.Rect.new(c[0u64], c[1u64], c[2u64], c[3u64])
+            } else { ui.Rect.zero() }
+        }
+        let end = at.to_u64() + run.byte_len.to_u64()
+        if end > text.len() { continue }
+        let bytes = text[at.to_u64()..end]
+        let r = ui.SelectRun {
+            node, run: ri.to_u32(), at, len: run.byte_len, hash: select_hash(bytes), rect, clip,
+            clip_ix, band, overlay: (run.align & 128u8) != 0u8, align: run.align & 3u8,
+            adv: SELECT_NO_ADV, scalars: select_scalars(bytes),
+        }
+        if !visible_any(r) { continue }
+        r.adv = t.find_adv(r.node, r.hash, r.scalars)
+        t.runs.push(r)
+    }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn TextSelect.find_adv(t: ui.TextSelect, node: u32, hash: u64, scalars: u32) -> u32 {
+    let best = SELECT_NO_ADV
+    for key in t.adv_keys {
+        if key.hash != hash || key.n != scalars + 1u32 { continue }
+        if key.node == node { return key.at }
+        best = key.at
+    }
+    best
+}
+
+/// Takes host-measured glyph advances for the runs of the last `collect`, in `runs` order:
+/// for each frame run with a non-zero size, `count` followed by `count` cumulative x offsets
+/// (0 first). Runs whose count is not their scalar count plus one are skipped. `runs` must be
+/// the same list passed to `collect`. Returns true when a selection exists (repaint).
+pub fn TextSelect.measure(mut t: ui.TextSelect, runs: [ui.engine.TextRun], text: [u8], data: [f32]) -> bool {
+    t.adv_keys.clear()
+    t.adv.clear()
+    let p = 0u64
+    let sel = 0u64
+    for ri in 0u64..runs.len() {
+        let run = runs[ri]
+        if run.size_milli == 0u16 { continue }
+        if p >= data.len() { break }
+        let count_f = data[p]
+        if !(count_f >= 0.0) || !(count_f < 16777216.0) { break }
+        let count = count_f.to_u32()
+        p += 1u64
+        if p + count.to_u64() > data.len() { break }
+        while sel < t.runs.len() && t.runs[sel].run.to_u64() < ri { sel += 1u64 }
+        if sel < t.runs.len() && t.runs[sel].run.to_u64() == ri && t.runs[sel].scalars + 1u32 == count {
+            let at = t.adv.len().to_u32()
+            for k in 0u64..count.to_u64() { t.adv.push(data[p + k]) }
+            t.adv_keys.push(SelectAdvKey { node: t.runs[sel].node, hash: t.runs[sel].hash, at, n: count })
+            t.runs[sel].adv = at
+        }
+        p += count.to_u64()
+    }
+    let _ = text
+    t.active
+}
+
+/// X of the boundary before scalar `k` of run `r`.
+@budget(max_heap_allocs: 0)
+priv fn TextSelect.x_at(t: ui.TextSelect, r: ui.SelectRun, k: u32) -> f32 {
+    let n = r.scalars
+    let kk = if k > n { n } else { k }
+    if r.adv != SELECT_NO_ADV && r.adv.to_u64() + n.to_u64() < t.adv.len() {
+        let base = r.adv.to_u64()
+        let total = t.adv[base + n.to_u64()]
+        let x0 = if r.align == 1u8 { r.rect.x + (r.rect.w - total) * 0.5 }
+            else if r.align == 2u8 { r.rect.x + r.rect.w - total }
+            else { r.rect.x }
+        return x0 + t.adv[base + kk.to_u64()]
+    }
+    if n == 0u32 { return r.rect.x }
+    r.rect.x + r.rect.w * kk.to_f32() / n.to_f32()
+}
+
+/// Scalar index of byte offset `byte` in `bytes`.
+@budget(max_heap_allocs: 0)
+priv fn scalar_of(bytes: [u8], byte: u32) -> u32 {
+    let end = std.num.min<u64>(byte.to_u64(), bytes.len())
+    select_scalars(bytes[0u64..end])
+}
+
+/// Byte offset of scalar `k` in `bytes`.
+@budget(max_heap_allocs: 0)
+priv fn byte_of(bytes: [u8], k: u32) -> u32 {
+    let seen = 0u32
+    for i in 0u64..bytes.len() {
+        if (bytes[i] & 0xC0u8) != 0x80u8 {
+            if seen == k { return i.to_u32() }
+            seen += 1u32
+        }
+    }
+    bytes.len().to_u32()
+}
+
+/// The byte boundary in run `r` nearest `x`, snapped to a grapheme cluster.
+priv fn TextSelect.byte_at_x(t: ui.TextSelect, r: ui.SelectRun, text: [u8], x: f32) -> u32 {
+    let bytes = run_bytes(text, r)
+    let best = 0u32
+    let best_d = std.f32.abs(x - t.x_at(r, 0u32))
+    for k in 1u32..r.scalars + 1u32 {
+        let d = std.f32.abs(x - t.x_at(r, k))
+        if d < best_d { best_d = d; best = k }
+    }
+    let b = byte_of(bytes, best)
+    ui.edit_snap(bytes, 0u64, bytes.len(), b.to_u64()).to_u32()
+}
+
+/// Index of the run under `(x, y)` (within `slop` points), if any.
+@budget(max_heap_allocs: 0)
+pub fn TextSelect.run_at(t: ui.TextSelect, x: f32, y: f32, slop: f32) -> Option<u64> {
+    let i = t.runs.len()
+    // Later runs draw on top: search back to front.
+    while i > 0u64 {
+        i -= 1u64
+        let r = t.runs[i]
+        let g = ui.Rect.new(r.rect.x - slop, r.rect.y, r.rect.w + slop * 2.0, r.rect.h)
+        if rect_has(g, x, y) && visible_at(r, x, y) { return .Some(i) }
+    }
+    .None
+}
+
+/// The run a drag at `(x, y)` lands on: the run under it, else the nearest run on that line,
+/// else the nearest line.
+@budget(max_heap_allocs: 0)
+priv fn TextSelect.nearest(t: ui.TextSelect, x: f32, y: f32) -> Option<u64> {
+    if t.run_at(x, y, 0.0) is .Some(i) { return .Some(i) }
+    let best: Option<u64> = .None
+    let best_dy = 3.0e38f32
+    let best_dx = 3.0e38f32
+    for i in 0u64..t.runs.len() {
+        let r = t.runs[i]
+        let dy = if y < r.rect.y { r.rect.y - y } else if y >= r.rect.y + r.rect.h { y - (r.rect.y + r.rect.h) } else { 0.0 }
+        let dx = if x < r.rect.x { r.rect.x - x } else if x >= r.rect.x + r.rect.w { x - (r.rect.x + r.rect.w) } else { 0.0 }
+        if dy < best_dy || (dy == best_dy && dx < best_dx) {
+            best_dy = dy
+            best_dx = dx
+            best = .Some(i)
+        }
+    }
+    best
+}
+
+@budget(max_heap_allocs: 0)
+priv fn TextSelect.point(t: ui.TextSelect, i: u64, byte: u32) -> ui.SelectPoint {
+    ui.SelectPoint { node: t.runs[i].node, hash: t.runs[i].hash, byte }
+}
+
+/// Run index of `p` in this frame: the same node with the same text, else the nearest node
+/// with the same text.
+@budget(max_heap_allocs: 0)
+pub fn TextSelect.resolve(t: ui.TextSelect, p: ui.SelectPoint) -> Option<u64> {
+    let best: Option<u64> = .None
+    let best_d = std.u64.MAX
+    for i in 0u64..t.runs.len() {
+        let r = t.runs[i]
+        if r.hash != p.hash { continue }
+        if r.node == p.node { return .Some(i) }
+        let d = if r.node > p.node { (r.node - p.node).to_u64() } else { (p.node - r.node).to_u64() }
+        if d < best_d { best_d = d; best = .Some(i) }
+    }
+    best
+}
+
+/// The selected span as `(first run, first byte, last run, end byte)` in reading order, or
+/// `.None` when nothing (or nothing visible) is selected.
+@budget(max_heap_allocs: 0)
+pub fn TextSelect.span(t: ui.TextSelect) -> Option<(u64, u32, u64, u32)> {
+    if !t.active { return .None }
+    let a = t.resolve(t.anchor)?
+    let c = t.resolve(t.caret)?
+    let (lo, lo_b, hi, hi_b) = if a < c || (a == c && t.anchor.byte <= t.caret.byte) {
+        (a, t.anchor.byte, c, t.caret.byte)
+    } else { (c, t.caret.byte, a, t.anchor.byte) }
+    if lo == hi && lo_b == hi_b { return .None }
+    .Some((lo, std.num.min<u32>(lo_b, t.runs[lo].len), hi, std.num.min<u32>(hi_b, t.runs[hi].len)))
+}
+
+/// True when some text is selected.
+pub fn TextSelect.has_selection(t: ui.TextSelect) -> bool { t.span() is .Some(_) }
+
+/// Drops the selection. Returns true when one existed.
+pub fn TextSelect.clear(mut t: ui.TextSelect) -> bool {
+    let had = t.active
+    t.active = false
+    t.dragging = false
+    had
+}
+
+/// Selects every selectable run. Returns true when there is any text.
+pub fn TextSelect.select_all(mut t: ui.TextSelect) -> bool {
+    if t.runs.len() == 0u64 { return false }
+    let last = t.runs.len() - 1u64
+    t.anchor = t.point(0u64, 0u32)
+    t.caret = t.point(last, t.runs[last].len)
+    t.active = true
+    t.dragging = false
+    true
+}
+
+/// A primary press at `(x, y)` at `now_ns`. Starts (or, on a second or third press in place,
+/// widens to a word or run) a selection when the press lands on selectable text and returns
+/// true; otherwise clears any selection and returns false so the press routes normally.
+/// Hosts pass `blocked` when an interactive control is under the point.
+pub fn TextSelect.press(mut t: ui.TextSelect, text: [u8], x: f32, y: f32, now_ns: u64, blocked: bool) -> bool {
+    let found = t.run_at(x, y, 2.0)
+    if blocked || found is .None {
+        let _ = t.clear()
+        t.clicks = 0u32
+        return false
+    }
+    let .Some(i) = found else { return false }
+    let r = t.runs[i]
+    let near = std.f32.abs(x - t.last_x) <= 4.0 && std.f32.abs(y - t.last_y) <= 4.0
+    let again = t.clicks > 0u32 && near && i == t.last_run && now_ns >= t.last_ns
+        && now_ns - t.last_ns <= SELECT_MULTI_CLICK_NS
+    t.clicks = if again { if t.clicks >= 3u32 { 1u32 } else { t.clicks + 1u32 } } else { 1u32 }
+    t.last_ns = now_ns
+    t.last_x = x
+    t.last_y = y
+    t.last_run = i
+    let b = t.byte_at_x(r, text, x)
+    t.unit = t.clicks
+    if t.clicks == 2u32 {
+        let bytes = run_bytes(text, r)
+        let (lo, hi) = ui.edit_run(bytes, 0u64, bytes.len(), b.to_u64())
+        t.anchor = t.point(i, lo.to_u32())
+        t.caret = t.point(i, hi.to_u32())
+    } else if t.clicks == 3u32 {
+        t.anchor = t.point(i, 0u32)
+        t.caret = t.point(i, r.len)
+    } else {
+        t.anchor = t.point(i, b)
+        t.caret = t.anchor
+    }
+    t.word_lo = t.anchor
+    t.word_hi = t.caret
+    t.active = true
+    t.dragging = true
+    true
+}
+
+/// Pointer moved to `(x, y)` while pressed. Returns true when the drag is ours.
+pub fn TextSelect.drag(mut t: ui.TextSelect, text: [u8], x: f32, y: f32) -> bool {
+    if !t.dragging { return false }
+    let .Some(i) = t.nearest(x, y) else { return true }
+    let r = t.runs[i]
+    let b = t.byte_at_x(r, text, x)
+    if t.unit == 1u32 {
+        t.caret = t.point(i, b)
+        return true
+    }
+    // Word or run drags keep the first unit selected and grow by whole units.
+    let (lo, hi) = if t.unit == 2u32 {
+        let bytes = run_bytes(text, r)
+        let (l, h) = ui.edit_run(bytes, 0u64, bytes.len(), b.to_u64())
+        (l.to_u32(), h.to_u32())
+    } else { (0u32, r.len) }
+    let .Some(first) = t.resolve(t.word_lo) else { return true }
+    let before = i < first || (i == first && lo < t.word_lo.byte)
+    if before {
+        t.anchor = t.word_hi
+        t.caret = t.point(i, lo)
+    } else {
+        t.anchor = t.word_lo
+        t.caret = t.point(i, hi)
+    }
+    true
+}
+
+/// The press ended. Returns true when the press was ours. A press that never moved leaves no
+/// selection behind, so a plain click still clears.
+pub fn TextSelect.release(mut t: ui.TextSelect) -> bool {
+    if !t.dragging { return false }
+    t.dragging = false
+    if t.anchor == t.caret { t.active = false }
+    true
+}
+
+/// The selected text: runs joined by a tab on one line and a newline between lines.
+pub fn TextSelect.text(t: ui.TextSelect, text: [u8]) -> str {
+    let .Some((lo, lo_b, hi, hi_b)) = t.span() else { return "" }
+    let out = Vec.with_capacity<u8>(64u64)
+    for i in lo..hi + 1u64 {
+        let r = t.runs[i]
+        let bytes = run_bytes(text, r)
+        let from = if i == lo { lo_b.to_u64() } else { 0u64 }
+        let to = if i == hi { hi_b.to_u64() } else { bytes.len() }
+        if i > lo {
+            let prev = t.runs[i - 1u64]
+            let same_line = std.f32.abs((prev.rect.y + prev.rect.h * 0.5) - (r.rect.y + r.rect.h * 0.5))
+                < std.num.max<f32>(prev.rect.h, r.rect.h) * 0.5
+            out.push(if same_line { 9u8 } else { 10u8 })
+        }
+        // A whole run drops the padding spaces (and en spaces) layouts pad labels with.
+        if from == 0u64 && to == bytes.len() {
+            while to > 0u64 && bytes[to - 1u64] == 32u8 { to -= 1u64 }
+            while to >= 3u64 && bytes[to - 3u64] == 0xE2u8 && bytes[to - 2u64] == 0x80u8 && bytes[to - 1u64] == 0x82u8 { to -= 3u64 }
+        }
+        if from < to && to <= bytes.len() { out.push_bytes(bytes[from..to]) }
+    }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+/// Appends the highlight quads for the selected span to `out`, one per selected run, each in
+/// its run's band, layer and clip so it paints under that run's glyphs.
+pub fn TextSelect.quads(t: ui.TextSelect, text: [u8], mut out: Vec<ui.engine.QuadInst>) {
+    let .Some((lo, lo_b, hi, hi_b)) = t.span() else { return }
+    for i in lo..hi + 1u64 {
+        let r = t.runs[i]
+        let bytes = run_bytes(text, r)
+        let k0 = if i == lo { scalar_of(bytes, lo_b) } else { 0u32 }
+        let k1 = if i == hi { scalar_of(bytes, hi_b) } else { r.scalars }
+        if k1 <= k0 { continue }
+        let x0 = t.x_at(r, k0)
+        let x1 = t.x_at(r, k1)
+        if !(x1 > x0) { continue }
+        let rect = ui.Rect.new(x0, r.rect.y, x1 - x0, r.rect.h)
+        let inline = if r.clip_ix == ui.engine.NO_CLIP { r.clip } else { ui.Rect.zero() }
+        let q = ui.engine.quad(rect, inline, ui.engine.QUAD_RECT, ui.engine.quad_flags_for_band(r.band, r.overlay),
+            2.0, 0.0, t.fill, t.fill, 0.0, 0.0, 0.0, 1.0)
+        out.push(if r.clip_ix != ui.engine.NO_CLIP { q.with_clip_ix(r.clip_ix) } else { q })
+    }
+}

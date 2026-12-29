@@ -1,0 +1,144 @@
+namespace ui_web_selection_tests
+
+@derive(Copy, Eq)
+enum SelMsg { Go }
+
+@derive(Copy)
+struct SelApp { clicks: u32 = 0u32 }
+
+priv fn sel_draw(_s: SelApp, mut v: ui.View<SelMsg>) {
+    v.col("root", ui.Box {}, |mut v| {
+        v.label("alpha beta")
+        v.label("gamma")
+        v.button("go", "Go", SelMsg.Go)
+    })
+}
+
+priv fn sel_on(mut s: SelApp, move msg: SelMsg, move cmds: ui.Cmds<SelMsg>) -> ui.Cmds<SelMsg> {
+    match msg { SelMsg.Go => { s.clicks += 1u32 } }
+    cmds
+}
+
+/// Rect (x, y, w, h) of the `n`th text run whose bytes equal `want`.
+priv fn run_rect(surf: ui.web.Surface<SelMsg>, want: str) -> (f32, f32, f32, f32) {
+    let text = surf.win.slab.v.decl.bytes.view_of()
+    for r in surf.runs {
+        let at = r.byte_off.to_u64()
+        let end = at + r.byte_len.to_u64()
+        if end <= text.len() && std.bytes.cmp(text[at..end], want) is .Equal {
+            let c = std.simd.f32x4.to_array(r.rect)
+            return (c[0u64], c[1u64], c[2u64], c[3u64])
+        }
+    }
+    (0.0, 0.0, 0.0, 0.0)
+}
+
+priv fn step(mut surf: ui.web.Surface<SelMsg>, mut app: SelApp, t: u64, kind: u32, mods: u32, x: f32, y: f32) -> ui.web.FrameHeader {
+    surf.step_with(mut app, t, kind, mods, (x * 16.0).to_i32(), (y * 16.0).to_i32(), sel_draw, sel_on)
+}
+
+priv fn selected(surf: ui.web.Surface<SelMsg>) -> str { surf.selection_text() }
+
+test "drag across two labels selects in reading order, paints highlight quads, and copies" {
+    let surf = ui.web.Surface.open<SelMsg>(400.0, 300.0, true)
+    surf.win.prefer(.Instant)
+    let app = SelApp {}
+    let h0 = step(mut surf, mut app, 1000u64, 0u32, 0u32, 0.0, 0.0)
+    assert !h0.has_selection
+    let (ax, ay, _aw, ah) = run_rect(surf, "alpha beta")
+    let (gx, gy, gw, gh) = run_rect(surf, "gamma")
+    assert gh > 0.0 && ah > 0.0
+
+    let _ = step(mut surf, mut app, 2000u64, ui.engine.EV_DOWN, 0u32, ax + 0.5, ay + ah * 0.5)
+    let _ = step(mut surf, mut app, 3000u64, ui.engine.EV_MOVE, 0u32, gx + gw + 4.0, gy + gh * 0.5)
+    let h = step(mut surf, mut app, 4000u64, ui.engine.EV_UP, 0u32, gx + gw + 4.0, gy + gh * 0.5)
+    assert h.has_selection
+    assert selected(surf) == "alpha beta\ngamma"
+    assert h.select_text_len == 16u32
+    assert h.quads.to_u64() >= surf.shell.core.fb.quads.len() + 2u64
+    // The selected text follows the frame's text plane.
+    let words: [u32; 32] = [0u32; 32]
+    assert ui.web.write_header(h, mut words) == 1u32
+    assert (words[1u64] & ui.web.FLAG_SELECTION) != 0u32 && (words[1u64] & ui.web.FLAG_COPY) == 0u32
+    assert words[27u64] == 16u32
+    assert app.clicks == 0u32
+
+    // Ctrl/Cmd+C asks the host to copy once.
+    let hc = step(mut surf, mut app, 5000u64, ui.engine.EV_KEY, 1u32, 0.0, 0.0)
+    let _ = hc
+    let hk = surf.step_with(mut app, 5100u64, ui.engine.EV_KEY, 1u32, 99, 0, sel_draw, sel_on)
+    assert hk.copy && hk.has_selection
+    let hn = surf.step_with(mut app, 5200u64, 0u32, 0u32, 0, 0, sel_draw, sel_on)
+    assert !hn.copy && hn.has_selection
+
+    // Escape clears.
+    let he = surf.step_with(mut app, 5300u64, ui.engine.EV_KEY, 0u32, 27, 0, sel_draw, sel_on)
+    assert !he.has_selection && selected(surf) == ""
+}
+
+test "double-click selects a word, a plain click clears, and Ctrl+A takes every label but not buttons" {
+    let surf = ui.web.Surface.open<SelMsg>(400.0, 300.0, true)
+    surf.win.prefer(.Instant)
+    let app = SelApp {}
+    let _ = step(mut surf, mut app, 1000u64, 0u32, 0u32, 0.0, 0.0)
+    let (ax, ay, aw, ah) = run_rect(surf, "alpha beta")
+    // Without measured advances glyphs spread evenly: "beta" is the last 4 of 10 scalars.
+    let bx = ax + aw * 0.8
+    let by = ay + ah * 0.5
+    let _ = step(mut surf, mut app, 2000u64, ui.engine.EV_DOWN, 0u32, bx, by)
+    let _ = step(mut surf, mut app, 2010u64, ui.engine.EV_UP, 0u32, bx, by)
+    let _ = step(mut surf, mut app, 2100u64, ui.engine.EV_DOWN, 0u32, bx, by)
+    let h = step(mut surf, mut app, 2110u64, ui.engine.EV_UP, 0u32, bx, by)
+    assert h.has_selection && selected(surf) == "beta"
+
+    // A click (no drag) on text far later clears the word.
+    let hc0 = step(mut surf, mut app, 9000000000u64, ui.engine.EV_DOWN, 0u32, ax + 1.0, by)
+    let _ = hc0
+    let hc = step(mut surf, mut app, 9000000010u64, ui.engine.EV_UP, 0u32, ax + 1.0, by)
+    assert !hc.has_selection
+
+    let ha = surf.step_with(mut app, 9100000000u64, ui.engine.EV_KEY, 1u32, 97, 0, sel_draw, sel_on)
+    assert ha.has_selection && selected(surf) == "alpha beta\ngamma"
+}
+
+test "presses on buttons still click and never start a selection" {
+    let surf = ui.web.Surface.open<SelMsg>(400.0, 300.0, true)
+    surf.win.prefer(.Instant)
+    let app = SelApp {}
+    let _ = step(mut surf, mut app, 1000u64, 0u32, 0u32, 0.0, 0.0)
+    let (gx, gy, gw, gh) = run_rect(surf, "Go")
+    assert gw > 0.0
+    let _ = step(mut surf, mut app, 2000u64, ui.engine.EV_DOWN, 0u32, gx + gw * 0.5, gy + gh * 0.5)
+    let h = step(mut surf, mut app, 2010u64, ui.engine.EV_UP, 0u32, gx + gw * 0.5, gy + gh * 0.5)
+    assert app.clicks == 1u32
+    assert !h.has_selection
+}
+
+test "measured advances move the hit test and highlight onto the drawn glyphs" {
+    let surf = ui.web.Surface.open<SelMsg>(400.0, 300.0, true)
+    surf.win.prefer(.Instant)
+    let app = SelApp {}
+    let _ = step(mut surf, mut app, 1000u64, 0u32, 0u32, 0.0, 0.0)
+    // Host advances: every glyph 10 pt wide, for every run in `runs` order.
+    let data = Vec.with_capacity<f32>(64u64)
+    let text = surf.win.slab.v.decl.bytes.view_of()
+    for r in surf.runs {
+        if r.size_milli == 0u16 { continue }
+        let n = ui.select_scalars(text[r.byte_off.to_u64()..r.byte_off.to_u64() + r.byte_len.to_u64()])
+        data.push((n + 1u32).to_f32())
+        for k in 0u32..n + 1u32 { data.push(k.to_f32() * 10.0) }
+    }
+    let _ = surf.measure(data.view_of())
+    let (ax, ay, _aw, ah) = run_rect(surf, "alpha beta")
+    // x = 30..50 covers glyphs 3..5 ("ha") at 10 pt each.
+    let _ = step(mut surf, mut app, 2000u64, ui.engine.EV_DOWN, 0u32, ax + 30.0, ay + ah * 0.5)
+    let _ = step(mut surf, mut app, 2010u64, ui.engine.EV_MOVE, 0u32, ax + 50.0, ay + ah * 0.5)
+    let h = step(mut surf, mut app, 2020u64, ui.engine.EV_UP, 0u32, ax + 50.0, ay + ah * 0.5)
+    assert h.has_selection && selected(surf) == "ha"
+    let base = surf.shell.core.fb.quads.len()
+    let out = Vec.with_capacity<ui.engine.QuadInst>(h.quads.to_u64())
+    for _ in 0u32..h.quads { out.push(surf.shell.core.fb.quads[0u64]) }
+    assert surf.copy_quads(mut out.view_of_mut()) == h.quads
+    let q = std.simd.f32x4.to_array(out[base].rect)
+    assert std.f32.abs(q[0u64] - (ax + 30.0)) < 0.01 && std.f32.abs(q[2u64] - 20.0) < 0.01
+}

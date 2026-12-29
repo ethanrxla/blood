@@ -1,4 +1,4 @@
-import { EV, A11Y_ACT, ROLE, A11Y_FLAG, CTRL_OVERLAY, EDIT_OP, STRIDE } from './abi.js'
+import { EV, A11Y_ACT, ROLE, A11Y_FLAG, CTRL_OVERLAY, EDIT_OP, STRIDE, BUTTON_SHIFT } from './abi.js'
 import { bindEditor } from './editor.js'
 import { openWindow } from './window.js'
 import { load, renderer } from './render.js'
@@ -204,6 +204,30 @@ const clampI32 = v => v > 0x7fffffff ? 0x7fffffff : v < -0x80000000 ? -0x8000000
 const isInputElement = node => !!node && (typeof HTMLInputElement !== 'undefined' ? node instanceof HTMLInputElement : node.tagName === 'INPUT')
 const isEditableTarget = node => isInputElement(node) || (!!node && (node.tagName === 'TEXTAREA' || !!node.isContentEditable))
 const isTextTarget = node => isEditableTarget(node) || (!!node && node.tagName === 'SELECT')
+
+// Blood owns read-only text selection (`ui.TextSelect`); the host only hands the selected text
+// to the system clipboard when a frame asks (`frame.copied`).
+function writeClipboard(text) {
+  if (!text) return
+  const fallback = () => {
+    if (typeof document === 'undefined' || !document.body) return
+    const area = document.createElement('textarea')
+    area.value = text
+    area.setAttribute('readonly', '')
+    area.style.cssText = 'position:fixed;left:-9999px;top:0;opacity:0'
+    const active = document.activeElement
+    document.body.appendChild(area)
+    area.select()
+    try { document.execCommand('copy') } catch {}
+    area.remove()
+    active?.focus?.({ preventScroll: true })
+  }
+  try {
+    const p = typeof navigator !== 'undefined' ? navigator.clipboard?.writeText(text) : null
+    if (p && typeof p.catch === 'function') p.catch(fallback)
+    else fallback()
+  } catch { fallback() }
+}
 const INTERACTIVE_SELECTOR = 'a,button,summary,details,input,textarea,select,[contenteditable]:not([contenteditable="false"]),[tabindex]:not([tabindex="-1"])'
 const INTERACTIVE_TAGS = new Set(['A', 'BUTTON', 'SUMMARY', 'DETAILS', 'INPUT', 'TEXTAREA', 'SELECT'])
 const isInteractiveOutside = node => {
@@ -878,7 +902,7 @@ export async function start(opts = {}) {
   let width = 0, height = fixedHeight || posFinite(surface.clientHeight) || 134
   let scale = 1, serial = 0, sendSeq = 0, raf = 0, timer = 0, pointer = null, pointerCaptured = false
   let detachWindowPointer = null, observer = null, sync = null, tornDown = false
-  let lastInputWasPointer = false, lastFrame = null, lastStepNow = 0
+  let lastInputWasPointer = false, lastFrame = null, lastStepNow = 0, lastSelection = ''
   let showShapes = el('back-toggle')?.checked !== false, showLabels = el('labels-toggle')?.checked !== false, lastInterleaved = false
   function applyShapesVis() {
     const vis = showShapes ? 'visible' : 'hidden'
@@ -988,6 +1012,8 @@ export async function start(opts = {}) {
         return null
       }
       lastFrame = frame
+      lastSelection = frame.selectionText ?? ''
+      if (frame.copied != null) writeClipboard(frame.copied)
       frame.pointerFocus = lastInputWasPointer
       paint(frame)
       sync(frame, type === ev.down)
@@ -1193,6 +1219,16 @@ export async function start(opts = {}) {
           send(ev.key, 0, 0)
         }
       }
+      const lower = typeof e.key === 'string' ? e.key.toLowerCase() : ''
+      if ((e.ctrlKey || e.metaKey) && !e.altKey && !e.isComposing && !e.defaultPrevented
+          && (lower === 'c' || lower === 'a') && !isTextTarget(e.target)
+          && !isTextTarget(typeof document !== 'undefined' ? document.activeElement : null)
+          && (inSurface(e.target) || isRootTarget(e.target))) {
+        // Ctrl/Cmd+C and +A reach Blood's text selection; the frame copies or selects all.
+        const frame = send(ev.key, 1 | (e.shiftKey ? 2 : 0), lower.codePointAt(0))
+        if (frame?.copied != null || (lower === 'a' && frame?.selectionText)) e.preventDefault()
+        return
+      }
       if (e.defaultPrevented || !noMod || e.isComposing) return
       if (isTextTarget(e.target)) { syncKeyMode(); return }
       if (e.key === 'PageDown' || e.key === 'PageUp') {
@@ -1230,6 +1266,22 @@ export async function start(opts = {}) {
       } else {
         syncKeyMode()
       }
+    })
+    // Right-click on selected text opens Blood's Copy menu instead of the browser's.
+    listen(surface, 'contextmenu', e => {
+      if (tornDown || ui.dead || !lastSelection || isInputElement(e.target)) return
+      const pt = readPoint(e)
+      if (!pt) return
+      const frame = send(ev.down, 1 << BUTTON_SHIFT, pt[0], pt[1])
+      if (frame?.menu) e.preventDefault()
+    })
+    // Copy from the browser's own menu or shortcuts while Blood holds the selection.
+    if (typeof document !== 'undefined' && typeof document.addEventListener === 'function') listen(document, 'copy', e => {
+      if (!lastSelection || isTextTarget(document.activeElement) || !e.clipboardData) return
+      const dom = typeof window.getSelection === 'function' ? window.getSelection() : null
+      if (dom && !dom.isCollapsed) return
+      e.clipboardData.setData('text/plain', lastSelection)
+      e.preventDefault()
     })
     listen(window, 'blur', () => { releasePointer(); send(ev.cancel) })
     observer = new ResizeObserver(resize)

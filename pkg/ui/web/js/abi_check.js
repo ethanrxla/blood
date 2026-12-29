@@ -142,6 +142,10 @@ export async function assertAbiSync(repoRoot = resolve(dirname(fileURLToPath(imp
   assert.equal(abi.FLAG_QUIT, surfConsts.get('FLAG_QUIT'))
   assert.equal(abi.FLAG_HAS_FOCUS_VALUE, surfConsts.get('FLAG_HAS_FOCUS_VALUE'))
   assert.equal(abi.FLAG_MODAL, surfConsts.get('FLAG_MODAL'))
+  assert.equal(abi.FLAG_SELECTION, surfConsts.get('FLAG_SELECTION'))
+  assert.equal(abi.FLAG_COPY, surfConsts.get('FLAG_COPY'))
+  assert.equal(abi.FLAG_MENU, surfConsts.get('FLAG_MENU'))
+  assert.equal(abi.BUTTON_SHIFT, surfConsts.get('BUTTON_SHIFT'))
   assert.equal(abi.SURFACE_VISIBLE, surfConsts.get('SURFACE_VISIBLE'))
   assert.equal(abi.SURFACE_OVERLAY, surfConsts.get('SURFACE_OVERLAY'))
   assert.equal(abi.CTRL_OVERLAY, surfConsts.get('CTRL_OVERLAY'))
@@ -204,6 +208,8 @@ export async function assertAbiSync(repoRoot = resolve(dirname(fileURLToPath(imp
     ['focusRev', 22, 'h.focus_rev.to_u32()'],
     ['focusValueAt', 24, 'fv_at'],
     ['focusValueLen', 25, 'fv_len'],
+    ['selectTextAt', 26, 'sel_at'],
+    ['selectTextLen', 27, 'sel_len'],
   ]
   for (const [k, word, expr] of expectedWords) {
     assert.equal(abi.HEADER[k], word * 4, `HEADER.${k} byte offset drift`)

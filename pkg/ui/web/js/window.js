@@ -1,9 +1,10 @@
 import {
   ABI_VERSION, HEADER_WORDS, HEADER_BYTES, MAX_EDIT_BYTES,
-  FLAG_RING, FLAG_QUIT, FLAG_HAS_FOCUS_VALUE, FLAG_MODAL, SURFACE_VISIBLE, SURFACE_OVERLAY, CTRL_OVERLAY,
+  FLAG_RING, FLAG_QUIT, FLAG_HAS_FOCUS_VALUE, FLAG_MODAL, FLAG_SELECTION, FLAG_COPY, FLAG_MENU,
+  SURFACE_VISIBLE, SURFACE_OVERLAY, CTRL_OVERLAY,
   HEADER, STRIDE, A11Y, SURFACE, decodeWakeup,
 } from './abi.js'
-import { readRuns } from './render.js'
+import { readRuns, measureAdvances } from './render.js'
 import { formatTrap } from './trap.js'
 
 export { ABI_VERSION, HEADER_WORDS, MAX_EDIT_BYTES }
@@ -139,6 +140,21 @@ export async function openWindow(bytes, width, height, reduced) {
     names: makePlane(1, e.read_surface_names),
     surfaces: makePlane(STRIDE.surface, e.read_surface_surfaces),
     input: makePlane(1, null),
+    advances: makePlane(4, null),
+  }
+  // Runs of the last frame, measured once before the next step so Blood hit-tests and
+  // highlights selections against the glyphs the canvas actually drew.
+  let lastRuns = null
+
+  function measureLastRuns() {
+    const runs = lastRuns
+    lastRuns = null
+    if (!runs || typeof e.measure_surface !== 'function') return
+    const xs = measureAdvances(runs)
+    if (!xs || !xs.length) return
+    ensurePlane(planes.advances, xs.length)
+    new Float32Array(e.memory.buffer, planes.advances.ptr, xs.length).set(xs)
+    e.measure_surface(handle, planes.advances.ptr, xs.length)
   }
 
   // Zero-copy view directly into Wasm linear memory. Valid only until the next `step()`,
@@ -148,6 +164,8 @@ export async function openWindow(bytes, width, height, reduced) {
     if (count === 0 || !plane.ptr) return EMPTY_U8
     return new Uint8Array(e.memory.buffer, plane.ptr, count * plane.stride)
   }
+
+  const hv2 = buffer => new DataView(buffer, headerPtr, HEADER_BYTES)
 
   function readControls(buffer, count, nameBytes) {
     const controls = []
@@ -225,6 +243,7 @@ export async function openWindow(bytes, width, height, reduced) {
     step(now, kind = 0, mods = 0, a = 0, b = 0) {
       const nowNs = msToNs(now)
       return guard(() => {
+        measureLastRuns()
         const ok = e.step_surface(
           handle, nowNs, kind, mods, a, b, headerPtr, HEADER_WORDS,
         )
@@ -284,7 +303,18 @@ export async function openWindow(bytes, width, height, reduced) {
         }
         lastFocus = focus
         lastFocusRev = focusRev
+        lastRuns = runs
+        let selectionText = ''
+        if (!(flags & FLAG_QUIT) && (flags & FLAG_SELECTION)) {
+          const at = hv2(buffer).getUint32(HEADER.selectTextAt, true)
+          const len = hv2(buffer).getUint32(HEADER.selectTextLen, true)
+          if (at + len > ntext) throw Error('Invalid selection range')
+          selectionText = decoder.decode(new Uint8Array(buffer, planes.text.ptr + at, len))
+        }
         return {
+          selectionText,
+          copied: selectionText && (flags & FLAG_COPY) ? selectionText : null,
+          menu: !!selectionText && !!(flags & FLAG_MENU),
           abi,
           quit: !!(flags & FLAG_QUIT),
           selection: [anchor, caret],

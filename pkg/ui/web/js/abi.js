@@ -14,6 +14,11 @@ export const FLAG_HAS_DEADLINE = 8
 export const FLAG_QUIT = 16
 export const FLAG_HAS_FOCUS_VALUE = 32
 export const FLAG_MODAL = 64
+export const FLAG_SELECTION = 128
+export const FLAG_COPY = 256
+export const FLAG_MENU = 512
+// Pointer button in EV.down/EV.up `mods` bits 16-17 (0 left, 1 right, 2 middle).
+export const BUTTON_SHIFT = 16
 
 export const SURFACE_VISIBLE = 1
 export const SURFACE_OVERLAY = 2
@@ -85,6 +90,8 @@ export const HEADER = Object.freeze({
   focusRev: 88,
   focusValueAt: 96,
   focusValueLen: 100,
+  selectTextAt: 104,
+  selectTextLen: 108,
 })
 
 export const STRIDE = Object.freeze({

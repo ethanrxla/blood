@@ -1322,6 +1322,48 @@ export function labels(ink, runs, width, height, scale, layer = 'all', clear = t
   }
 }
 
+let measureInk = null, measureScale = 1
+const advanceCache = new Map()
+
+// Hosts that paint labels at a different size than `readRuns` reports (a renderer that shrinks
+// every run by a constant) set the same factor here so measured advances match the paint.
+export function setMeasureScale(k) {
+  measureScale = Number.isFinite(k) && k > 0 ? k : 1
+}
+
+// Cumulative canvas advances for `runs` (from `readRuns`), the glue behind Blood's read-only
+// text selection (`ui.TextSelect.measure`): per run, the scalar count plus one, then the x of
+// each scalar boundary from 0. Blood does all hit testing and highlighting with these numbers.
+// Returns null where no 2D canvas exists (headless tests).
+export function measureAdvances(runs) {
+  if (!measureInk) {
+    const c = typeof OffscreenCanvas === 'function' ? new OffscreenCanvas(1, 1)
+      : typeof document !== 'undefined' && document.createElement ? document.createElement('canvas') : null
+    measureInk = c?.getContext?.('2d') ?? null
+    if (!measureInk) return null
+  }
+  if (advanceCache.size > 20000) advanceCache.clear()
+  const out = []
+  for (const r of runs) {
+    const font = (FACES[r.face] ?? FACES[0]).replace('{s}', String(r.size * measureScale))
+    const key = font + '\0' + r.text
+    let xs = advanceCache.get(key)
+    if (!xs) {
+      measureInk.font = font
+      xs = [0]
+      let prefix = ''
+      for (const ch of r.text) {
+        prefix += ch
+        xs.push(measureInk.measureText(prefix).width)
+      }
+      advanceCache.set(key, xs)
+    }
+    out.push(xs.length)
+    for (const x of xs) out.push(x)
+  }
+  return Float32Array.from(out)
+}
+
 export function readRuns(buffer, r, nr, text, nt, clips = null, clipCount = 0) {
   if (!nr || !r) return []
   const validClips = validCount(clips, clipCount, STRIDE.clip)
